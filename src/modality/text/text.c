@@ -75,7 +75,7 @@ static const eos_tensor_t *find_layer(eos_model_t *m, uint32_t i, const char *na
 static eos_status_t matmul_w(const eosi_text_t *st,
                              const float *x, const eos_tensor_t *w,
                              float *y, uint32_t out_dim, uint32_t in_dim,
-                             float *scratch) {
+                             float *scratch, size_t scratch_elems) {
     const void *wd = eosi_tensor_data(w);
     if (wd == NULL) return EOS_E_INVALID_ARG;
     switch (eos_tensor_dtype(w)) {
@@ -85,6 +85,7 @@ static eos_status_t matmul_w(const eosi_text_t *st,
             /* Dequantize entire weight to scratch then call matmul_f32. */
             const eosi_f16_t *src = (const eosi_f16_t *)wd;
             size_t i, total = (size_t)out_dim * in_dim;
+            if (total > scratch_elems) return EOS_E_INTERNAL;
             for (i = 0; i < total; ++i) scratch[i] = eosi_f16_to_f32(src[i]);
             return st->ops->matmul_f32(x, scratch, y, 1, out_dim, in_dim);
         }
@@ -225,12 +226,18 @@ eos_status_t eosi_text_open(eos_model_t *model,
         st->n_layer * kv_per_layer * sizeof(float), 16);
     if (!st->k_cache || !st->v_cache) { s = EOS_E_OUT_OF_MEMORY; goto fail; }
 
-    /* Scratch: largest of {dequantized weight, sized work buffers}. */
+    /* Scratch: the per-step work buffers laid out in eosi_text_step,
+     * followed by a region at least as large as the largest weight for
+     * matmul_w's F16 dequant. The two must not overlap: the dequant
+     * region is written while the work buffers are still live. */
     {
+        size_t need_work = ((size_t)4 * st->n_embd
+                            + (size_t)2 * st->n_kv_head * st->head_dim
+                            + (size_t)3 * st->n_ff) * sizeof(float);
         size_t need_w = largest_w * sizeof(float);
         size_t need_qkv = (size_t)(st->n_embd + 2 * st->n_kv_head * st->head_dim
                                    + 2 * st->n_ff + st->n_vocab) * sizeof(float);
-        st->scratch_bytes = (need_w > need_qkv) ? need_w : need_qkv;
+        st->scratch_bytes = need_work + ((need_w > need_qkv) ? need_w : need_qkv);
         st->scratch = (float *)eosi_alloc(st->scratch_bytes, 16);
         if (st->scratch == NULL) { s = EOS_E_OUT_OF_MEMORY; goto fail; }
     }
@@ -269,6 +276,8 @@ eos_status_t eosi_text_step(eosi_text_t *st, uint32_t in_token,
     uint32_t n_embd, n_head, n_kvh, head_dim, n_ff;
     uint32_t pos;
     float   *x, *xn, *q, *k, *v, *attn_out, *ff_gate, *ff_up, *ff_tmp;
+    float   *wbuf;
+    size_t   wbuf_elems;
     uint8_t *cursor;
     uint32_t L, h, p, i;
     size_t   kv_stride;
@@ -303,6 +312,8 @@ eos_status_t eosi_text_step(eosi_text_t *st, uint32_t in_token,
     {
         size_t used = (size_t)(cursor - (uint8_t *)st->scratch);
         if (used > st->scratch_bytes) return EOS_E_INTERNAL;
+        wbuf       = (float *)cursor;
+        wbuf_elems = (st->scratch_bytes - used) / sizeof(float);
     }
 
     /* 1. Token embedding row → x. */
@@ -347,9 +358,9 @@ eos_status_t eosi_text_step(eosi_text_t *st, uint32_t in_token,
         if (r != EOS_OK) return r;
 
         /* 2b. q = xn · W_q^T, k = xn · W_k^T, v = xn · W_v^T */
-        r = matmul_w(st, xn, wq, q, n_embd,           n_embd, ff_tmp); if (r) return r;
-        r = matmul_w(st, xn, wk, k, n_kvh * head_dim, n_embd, ff_tmp); if (r) return r;
-        r = matmul_w(st, xn, wv, v, n_kvh * head_dim, n_embd, ff_tmp); if (r) return r;
+        r = matmul_w(st, xn, wq, q, n_embd,           n_embd, wbuf, wbuf_elems); if (r) return r;
+        r = matmul_w(st, xn, wk, k, n_kvh * head_dim, n_embd, wbuf, wbuf_elems); if (r) return r;
+        r = matmul_w(st, xn, wv, v, n_kvh * head_dim, n_embd, wbuf, wbuf_elems); if (r) return r;
 
         /* 2c. RoPE on q (per head) and k (per kv-head). */
         r = st->ops->rope(q, n_head, head_dim, pos, st->rope_base); if (r) return r;
@@ -401,7 +412,8 @@ eos_status_t eosi_text_step(eosi_text_t *st, uint32_t in_token,
         }
 
         /* 2f. attn_out = attn_out · W_o^T, add to residual. */
-        r = matmul_w(st, attn_out, wo, ff_tmp /*n_embd-sized scratch*/, n_embd, n_embd, q);
+        r = matmul_w(st, attn_out, wo, ff_tmp /*n_embd-sized scratch*/, n_embd, n_embd,
+                     wbuf, wbuf_elems);
         if (r) return r;
         for (i = 0; i < n_embd; ++i) x[i] += ff_tmp[i];
 
@@ -411,13 +423,13 @@ eos_status_t eosi_text_step(eosi_text_t *st, uint32_t in_token,
         if (r) return r;
 
         /* 2h. ff_gate = silu(xn · W_gate^T) ⊙ (xn · W_up^T) */
-        r = matmul_w(st, xn, wg, ff_gate, n_ff, n_embd, q); if (r) return r;
-        r = matmul_w(st, xn, wu, ff_up,   n_ff, n_embd, q); if (r) return r;
+        r = matmul_w(st, xn, wg, ff_gate, n_ff, n_embd, wbuf, wbuf_elems); if (r) return r;
+        r = matmul_w(st, xn, wu, ff_up,   n_ff, n_embd, wbuf, wbuf_elems); if (r) return r;
         r = st->ops->silu(ff_gate, ff_gate, n_ff);          if (r) return r;
         for (i = 0; i < n_ff; ++i) ff_tmp[i] = ff_gate[i] * ff_up[i];
 
         /* 2i. attn_out = ff_tmp · W_down^T, add to residual. */
-        r = matmul_w(st, ff_tmp, wd, attn_out, n_embd, n_ff, q); if (r) return r;
+        r = matmul_w(st, ff_tmp, wd, attn_out, n_embd, n_ff, wbuf, wbuf_elems); if (r) return r;
         for (i = 0; i < n_embd; ++i) x[i] += attn_out[i];
     }
 
@@ -427,7 +439,8 @@ eos_status_t eosi_text_step(eosi_text_t *st, uint32_t in_token,
             x, (const float *)eosi_tensor_data(st->output_norm), st->rms_eps,
             xn, 1, n_embd);
         if (r) return r;
-        r = matmul_w(st, xn, st->output_w, out_logits, st->n_vocab, n_embd, q);
+        r = matmul_w(st, xn, st->output_w, out_logits, st->n_vocab, n_embd,
+                     wbuf, wbuf_elems);
         if (r) return r;
     }
 

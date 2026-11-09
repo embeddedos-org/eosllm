@@ -19,6 +19,7 @@
 #include "core/internal.h"
 #include "core/model_internal.h"
 #include "format/eosm/eosm_internal.h"
+#include "modality/text/text.h"
 #if EOSLLM_HAVE_KERNEL_AVX2
 #include "kernels/avx2/avx2_internal.h"
 #endif
@@ -1533,6 +1534,178 @@ static void test_gguf_synthetic_roundtrip(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Text decoder: an F16 model must give the same logits as the same    */
+/* weights stored as F32. The F16 path dequantises each weight into    */
+/* step scratch; that buffer used to start in the middle of the live   */
+/* work buffers and run past the end of the allocation.                */
+/* ------------------------------------------------------------------ */
+
+#if EOSLLM_HAVE_MODALITY_TEXT
+
+#define TT_EMBD   8u
+#define TT_HEAD   2u
+#define TT_FF     16u
+#define TT_VOCAB  16u
+#define TT_CTX    4u
+#define GGML_F16  1u
+
+static uint8_t tt_buf[16384];
+static size_t  tt_pos;
+
+static void tt_append(const void *data, size_t n) {
+    if (tt_pos + n > sizeof(tt_buf)) { tt_pos = sizeof(tt_buf) + 1; return; }
+    memcpy(tt_buf + tt_pos, data, n);
+    tt_pos += n;
+}
+static void tt_u32(uint32_t v) { tt_append(&v, 4); }
+static void tt_u64(uint64_t v) { tt_append(&v, 8); }
+static void tt_lstr(const char *s) {
+    uint64_t l = (uint64_t)strlen(s);
+    tt_u64(l);
+    tt_append(s, (size_t)l);
+}
+static void tt_kv_u32(const char *key, uint32_t v) {
+    tt_lstr(key); tt_u32(GGUFV_U32); tt_u32(v);
+}
+
+typedef struct { const char *name; uint32_t d0, d1; int is_norm; } tt_tensor_t;
+
+static const tt_tensor_t tt_tensors[] = {
+    { "token_embd.weight",       TT_EMBD, TT_VOCAB, 0 },
+    { "output_norm.weight",      TT_EMBD, 0,        1 },
+    { "blk.0.attn_norm.weight",  TT_EMBD, 0,        1 },
+    { "blk.0.attn_q.weight",     TT_EMBD, TT_EMBD,  0 },
+    { "blk.0.attn_k.weight",     TT_EMBD, TT_EMBD,  0 },
+    { "blk.0.attn_v.weight",     TT_EMBD, TT_EMBD,  0 },
+    { "blk.0.attn_output.weight",TT_EMBD, TT_EMBD,  0 },
+    { "blk.0.ffn_norm.weight",   TT_EMBD, 0,        1 },
+    { "blk.0.ffn_gate.weight",   TT_EMBD, TT_FF,    0 },
+    { "blk.0.ffn_up.weight",     TT_EMBD, TT_FF,    0 },
+    { "blk.0.ffn_down.weight",   TT_FF,   TT_EMBD,  0 },
+};
+#define TT_NT (sizeof(tt_tensors) / sizeof(tt_tensors[0]))
+
+/* Small values that are exact in F16, so both encodings hold the same
+ * numbers and the forward passes must agree bit for bit. */
+static float tt_weight(unsigned t, size_t i) {
+    return (float)((int)((t * 37u + (unsigned)i * 11u) % 17u) - 8) / 16.0f;
+}
+
+/* Build a 1-layer llama GGUF whose matrices are F16 (use_f16) or F32.
+ * Norm weights are always F32 (the decoder reads them as float). */
+static size_t tt_build_gguf(int use_f16) {
+    size_t sizes[TT_NT], off = 0;
+    unsigned t;
+    tt_pos = 0;
+    tt_u32(GGUF_MAGIC_LE);
+    tt_u32(GGUF_VER);
+    tt_u64(TT_NT);
+    tt_u64(8);
+    tt_lstr("general.architecture"); tt_u32(GGUFV_STRING); tt_lstr("llama");
+    tt_kv_u32("general.alignment", 32);
+    tt_kv_u32("llama.embedding_length", TT_EMBD);
+    tt_kv_u32("llama.block_count", 1);
+    tt_kv_u32("llama.attention.head_count", TT_HEAD);
+    tt_kv_u32("llama.attention.head_count_kv", TT_HEAD);
+    tt_kv_u32("llama.feed_forward_length", TT_FF);
+    tt_kv_u32("llama.context_length", TT_CTX);
+    for (t = 0; t < TT_NT; ++t) {
+        const tt_tensor_t *d = &tt_tensors[t];
+        size_t n = (size_t)d->d0 * (d->d1 ? d->d1 : 1u);
+        int f16 = use_f16 && !d->is_norm;
+        sizes[t] = n * (f16 ? 2u : 4u);
+        tt_lstr(d->name);
+        tt_u32(d->d1 ? 2u : 1u);
+        tt_u64(d->d0);
+        if (d->d1) tt_u64(d->d1);
+        tt_u32(f16 ? GGML_F16 : GGML_F32);
+        tt_u64(off);
+        off += (sizes[t] + 31u) & ~(size_t)31u;
+    }
+    while ((tt_pos & 31u) != 0u) { uint8_t z = 0; tt_append(&z, 1); }
+    for (t = 0; t < TT_NT; ++t) {
+        const tt_tensor_t *d = &tt_tensors[t];
+        size_t n = (size_t)d->d0 * (d->d1 ? d->d1 : 1u), i;
+        int f16 = use_f16 && !d->is_norm;
+        for (i = 0; i < n; ++i) {
+            float w = d->is_norm ? 1.0f : tt_weight(t, i);
+            if (f16) { eosi_f16_t h = eosi_f32_to_f16(w); tt_append(&h, 2); }
+            else     { tt_append(&w, 4); }
+        }
+        while ((tt_pos & 31u) != 0u) { uint8_t z = 0; tt_append(&z, 1); }
+    }
+    return tt_pos;
+}
+
+/* Open the model from tt_buf and run two decode steps; logits of both
+ * steps go to out[0..2*TT_VOCAB). */
+static eos_status_t tt_run(const eos_format_vt_t *vt, size_t len, float *out) {
+    eos_backend_ops_t ops;
+    eos_model_t *m = NULL;
+    eosi_text_t *st = NULL;
+    eos_status_t s;
+    mem_stream_t mst = { tt_buf, len, 0 };
+    eos_stream_t strm = { &mst, mem_read, mem_seek, mem_size, mem_close };
+
+    memset(&ops, 0, sizeof(ops));
+    ops.matmul_f32 = eosi_scalar_matmul_f32;
+    ops.rmsnorm    = eosi_scalar_rmsnorm;
+    ops.softmax    = eosi_scalar_softmax;
+    ops.rope       = eosi_scalar_rope;
+    ops.silu       = eosi_scalar_silu;
+    ops.gelu       = eosi_scalar_gelu;
+
+    s = vt->open(&strm, &m);
+    if (s != EOS_OK) return s;
+    s = eosi_text_open(m, &ops, TT_CTX, &st);
+    if (s == EOS_OK) s = eosi_text_step(st, 3, out);
+    if (s == EOS_OK) s = eosi_text_step(st, 5, out + TT_VOCAB);
+    eosi_text_close(st);
+    eos_model_close(m);
+    return s;
+}
+
+static void test_text_f16_matches_f32(void) {
+    static float ref[2 * TT_VOCAB], got[2 * TT_VOCAB];
+    const eos_format_vt_t *vt = find_format_vt("gguf");
+    size_t len, i;
+    int same = 1;
+    eos_status_t s;
+
+    CHECK(vt != NULL, "text F16 vs F32: gguf format vt registered");
+    if (vt == NULL) return;
+
+    len = tt_build_gguf(0);
+    CHECK(len <= sizeof(tt_buf), "text F16 vs F32: F32 GGUF fits in buffer");
+    s = tt_run(vt, len, ref);
+    CHECK(s == EOS_OK, "text F16 vs F32: F32 model decodes 2 tokens");
+    if (s != EOS_OK) return;
+
+    len = tt_build_gguf(1);
+    CHECK(len <= sizeof(tt_buf), "text F16 vs F32: F16 GGUF fits in buffer");
+    s = tt_run(vt, len, got);
+    CHECK(s == EOS_OK, "text F16 vs F32: F16 model decodes 2 tokens");
+    if (s != EOS_OK) return;
+
+    for (i = 0; i < 2 * TT_VOCAB; ++i) {
+        if (!approx_eq(got[i], ref[i], 1e-5f)) {
+            fprintf(stderr, "      logit[%u] f16=%g f32=%g\n",
+                    (unsigned)i, (double)got[i], (double)ref[i]);
+            same = 0;
+        }
+    }
+    CHECK(same, "text F16 vs F32: F16 logits equal F32 logits");
+}
+
+#else /* !EOSLLM_HAVE_MODALITY_TEXT */
+
+static void test_text_f16_matches_f32(void) {
+    CHECK(1, "text F16 vs F32: text modality not built, skipped");
+}
+
+#endif
+
+/* ------------------------------------------------------------------ */
 /* JSONL streaming protocol — shape test. Validates that the documented
  * line schema in docs/cli.md (and consumed by the VS Code + browser
  * extensions) is exactly preserved by a simple synthetic emitter.
@@ -1630,6 +1803,7 @@ int main(void) {
     test_eos_free();
     test_backend_available();
     test_gguf_synthetic_roundtrip();
+    test_text_f16_matches_f32();
     test_jsonl_protocol_shape();
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
