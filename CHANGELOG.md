@@ -31,6 +31,18 @@ release may break the ABI; see `docs/abi.md` for the stability promise.
 
 ## [Unreleased]
 
+### Security
+
+- **`eosllm-server` only opens models inside `--models-dir`.** The
+  `"model"` key of `POST /generate` comes from an unauthenticated client
+  (any local process, or a web page through a simple CORS POST) and was
+  passed straight to `eos_model_open`, so any file the daemon could read
+  was parsed as a model. The path is now canonicalised and must resolve
+  to an existing regular file inside the new `--models-dir DIR` option; a
+  relative name is taken relative to that directory. Anything else gets
+  `403 Forbidden`, and without `--models-dir` every model path is
+  refused. New `make server-model-path` check.
+
 ### Added
 
 - **Multi-platform release pipeline** (Phase A, `.github/workflows/release.yml`)

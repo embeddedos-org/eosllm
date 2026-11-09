@@ -13,7 +13,7 @@ default); nothing is transmitted off your machine.
 2. Pin the eosllm icon to the toolbar.
 3. Click the icon → click *settings* → confirm `Server URL` is
    `http://127.0.0.1:7777` and (optionally) set `Model path` to a
-   GGUF file readable by the server.
+   GGUF file inside the server's `--models-dir` (see *Run the server*).
 
 ### Firefox
 
@@ -35,8 +35,13 @@ the engine release tarball:
 
 ```
 ./eosllm-server                                    # default 127.0.0.1:7777
-./eosllm-server --allow-origin chrome-extension://YOUR_EXT_ID
+./eosllm-server --allow-origin chrome-extension://YOUR_EXT_ID \
+                --models-dir ~/models              # needed for "Model path"
 ```
+
+The extension's *Model path* must point at a file inside the server's
+`--models-dir` (or be a file name relative to it); the server refuses
+any other path.
 
 The `--allow-origin` argument is needed for Chrome — it's the only way
 the daemon's CORS layer will accept fetches from your extension.

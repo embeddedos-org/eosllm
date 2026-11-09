@@ -2,6 +2,7 @@
  * tools/eosllm-server/main.c — single-binary local HTTP/SSE daemon.
  *
  *   eosllm-server [--port N] [--bind 127.0.0.1] [--allow-origin <orig>]
+ *                 [--models-dir <dir>]
  *
  * Routes:
  *   GET  /healthz   → "ok\n"            (200)
@@ -9,6 +10,8 @@
  *   POST /generate  → text/event-stream
  *                     Body JSON: { "prompt": "...", "max_tokens": N,
  *                                  "model": "<path>" (optional) }
+ *                     "model" must resolve to a file inside --models-dir
+ *                     (403 otherwise, and always 403 without it).
  *                     Response stream: one `event: token` per token,
  *                     then a final `event: done` carrying summary.
  *
@@ -31,14 +34,24 @@
  *   - JSON parser is a hand-rolled minimal subset that accepts only
  *     the documented schema; unknown keys are ignored, malformed
  *     input rejected with 400.
- *   - No path traversal: --model paths are passed through to
- *     eos_model_open which only opens the path it's given.
+ *   - Model paths: the "model" key comes from an unauthenticated
+ *     client (any local process, or a web page via a simple CORS
+ *     POST), so it is never opened as given. It is canonicalised
+ *     (symlinks and "..", resolved) and must land inside the
+ *     operator's --models-dir as a regular file; a relative name is
+ *     taken relative to that directory. Without --models-dir every
+ *     model path is refused with 403. The check and the open are two
+ *     steps, so --models-dir must not be writable by untrusted users.
  */
+#if !defined(_WIN32) && !defined(_WIN64)
+#  define _XOPEN_SOURCE 700   /* realpath() under -std=c99 */
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "eosllm/eosllm.h"
 #include "eosllm/model.h"
@@ -86,12 +99,16 @@
 #define EOSLLM_SERVER_VERSION "0.1.0"
 
 static const char *g_allow_origin = NULL;   /* CORS allow-list */
+static char        g_models_root[4096];     /* canonical --models-dir, "" = none */
 
 static void usage(void) {
     fprintf(stderr,
         "Usage: eosllm-server [--port N] [--bind ADDR] [--allow-origin ORIG]\n"
+        "                     [--models-dir DIR]\n"
         "\n"
         "Defaults: --port 7777 --bind 127.0.0.1\n"
+        "Request \"model\" paths must resolve inside --models-dir; without\n"
+        "it they are refused.\n"
         "\n"
         "Routes:\n"
         "  GET  /healthz   200, body=\"ok\\n\"\n"
@@ -190,6 +207,86 @@ static int json_parse_string(const char *cursor, char *out, size_t cap) {
 static int json_parse_int(const char *cursor) {
     if (cursor == NULL) return -1;
     return atoi(cursor);
+}
+
+/* ------------------------------------------------------------------ */
+/* Model path confinement                                              */
+/* ------------------------------------------------------------------ */
+
+/* Canonicalise an existing path into out. Returns 0, or -1 if the path
+ * does not exist or does not fit. */
+static int canon_path(const char *in, char *out, size_t cap) {
+#if defined(_WIN32) || defined(_WIN64)
+    /* _fullpath folds "." and ".." but does not follow links. */
+    if (_fullpath(out, in, cap) == NULL) return -1;
+    if (GetFileAttributesA(out) == INVALID_FILE_ATTRIBUTES) return -1;
+    return 0;
+#else
+    char  *r = realpath(in, NULL);
+    size_t l;
+    if (r == NULL) return -1;
+    l = strlen(r);
+    if (l >= cap) { free(r); return -1; }
+    memcpy(out, r, l + 1);
+    free(r);
+    return 0;
+#endif
+}
+
+static int is_sep(char c) {
+#if defined(_WIN32) || defined(_WIN64)
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+static int is_absolute(const char *p) {
+#if defined(_WIN32) || defined(_WIN64)
+    return is_sep(p[0]) || (p[0] != '\0' && p[1] == ':');
+#else
+    return p[0] == '/';
+#endif
+}
+
+/* 1 if path is a regular file (not a directory, FIFO or device). A FIFO
+ * would block the single-threaded daemon inside eos_model_open. */
+static int is_regular_file(const char *path) {
+#if defined(_WIN32) || defined(_WIN64)
+    struct _stat sb;
+    return _stat(path, &sb) == 0 && (sb.st_mode & _S_IFMT) == _S_IFREG;
+#else
+    struct stat sb;
+    return stat(path, &sb) == 0 && S_ISREG(sb.st_mode);
+#endif
+}
+
+/* Resolve a client-supplied model path. It must name an existing regular
+ * file whose canonical path is inside g_models_root. Returns 0 and writes
+ * the canonical path to out, or -1 if it is not allowed. */
+static int resolve_model_path(const char *req, char *out, size_t cap) {
+    char   joined[4096];
+    const char *src = req;
+    size_t rl = strlen(g_models_root);
+    int    n;
+
+    if (rl == 0) return -1;                       /* no --models-dir */
+    if (!is_absolute(req)) {
+        n = snprintf(joined, sizeof(joined), "%s%s%s", g_models_root,
+                     is_sep(g_models_root[rl - 1]) ? "" : "/", req);
+        if (n < 0 || (size_t)n >= sizeof(joined)) return -1;
+        src = joined;
+    }
+    if (canon_path(src, out, cap) != 0) return -1;
+#if defined(_WIN32) || defined(_WIN64)
+    if (_strnicmp(out, g_models_root, rl) != 0) return -1;
+#else
+    if (strncmp(out, g_models_root, rl) != 0) return -1;
+#endif
+    /* Prefix must end on a separator: /models-evil is not in /models. */
+    if (!is_sep(g_models_root[rl - 1]) && !is_sep(out[rl])) return -1;
+    if (!is_regular_file(out)) return -1;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -292,6 +389,11 @@ static void respond_405(SOCKET s) {
     respond_text(s, 405, "Method Not Allowed", "text/plain",
                  "405 method not allowed\n");
 }
+static void respond_403(SOCKET s, const char *why) {
+    char body[256];
+    snprintf(body, sizeof(body), "403 forbidden: %s\n", why);
+    respond_text(s, 403, "Forbidden", "text/plain", body);
+}
 static void respond_413(SOCKET s) {
     respond_text(s, 413, "Payload Too Large", "text/plain",
                  "413 payload too large\n");
@@ -335,6 +437,7 @@ static int sse_event(SOCKET s, const char *event, const char *data) {
 static void handle_generate(SOCKET s, const char *body, size_t blen) {
     char prompt[8192];
     char model_path[2048];
+    char model_real[4096];
     int  max_tokens = 64;
     eos_status_t st;
     eos_model_t   *m  = NULL;
@@ -366,12 +469,19 @@ static void handle_generate(SOCKET s, const char *body, size_t blen) {
             respond_400(s, "malformed \"model\"");
             return;
         }
+        if (model_path[0] != '\0'
+            && resolve_model_path(model_path, model_real, sizeof(model_real)) != 0) {
+            respond_403(s, g_models_root[0] != '\0'
+                ? "model is not a regular file inside --models-dir"
+                : "model paths are disabled; start the server with --models-dir");
+            return;
+        }
     }
 
     if (begin_sse(s) != 0) return;
 
     if (model_path[0] != '\0') {
-        st = eos_model_open(model_path, &m);
+        st = eos_model_open(model_real, &m);
         if (st != EOS_OK || m == NULL) {
             char msg[512];
             snprintf(msg, sizeof(msg),
@@ -580,12 +690,14 @@ int main(int argc, char **argv) {
     SOCKET listener;
     struct sockaddr_in addr;
     int yes = 1;
+    const char *models_dir = NULL;
     eos_status_t st;
 
     for (i = 1; i < argc; ++i) {
         if      (!strcmp(argv[i], "--port")          && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bind")          && i + 1 < argc) bind_addr = argv[++i];
         else if (!strcmp(argv[i], "--allow-origin")  && i + 1 < argc) g_allow_origin = argv[++i];
+        else if (!strcmp(argv[i], "--models-dir")    && i + 1 < argc) models_dir = argv[++i];
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
             { usage(); return 0; }
         else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V"))
@@ -596,6 +708,11 @@ int main(int argc, char **argv) {
     }
 
     if (port <= 0 || port > 65535) { fprintf(stderr, "bad --port\n"); return 2; }
+    if (models_dir != NULL
+        && canon_path(models_dir, g_models_root, sizeof(g_models_root)) != 0) {
+        fprintf(stderr, "bad --models-dir: %s\n", models_dir);
+        return 2;
+    }
 
     if (socket_init() != 0) {
         fprintf(stderr, "socket_init failed\n");

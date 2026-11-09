@@ -248,7 +248,7 @@ LIB := libeosllm.a
 # ---------------------------------------------------------------------
 # Top-level targets
 # ---------------------------------------------------------------------
-.PHONY: all lib test tools cli bench convert server config clean sanitize determinism fuzz-eosm fuzz-gguf fuzz-corpus fuzz-corpus-gguf benchmark bench-diff sanitize-bench smoke sanitize-cli smoke-all all-checks help check-errors check-includes stat server-smoke
+.PHONY: all lib test tools cli bench convert server config clean sanitize determinism fuzz-eosm fuzz-gguf fuzz-corpus fuzz-corpus-gguf benchmark bench-diff sanitize-bench smoke sanitize-cli smoke-all all-checks help check-errors check-includes stat server-smoke server-model-path
 
 all: lib
 
@@ -512,6 +512,15 @@ server-smoke: server
 	echo "$$cp" | grep -q '"library_version"' \
 	  || { echo "FAIL: /caps missing library_version"; echo "$$cp"; cat /tmp/eosllm-server.log; exit 1; }; \
 	echo "server-smoke: OK"
+
+# server-model-path: start the daemon with and without --models-dir and
+# check that POST /generate only opens model files inside that
+# directory (absolute paths, "..", symlinks and prefix siblings outside
+# it, and anything that is not a regular file, are refused with 403).
+# Uses port 7791 and stops if it is taken. POSIX hosts only, like
+# server-smoke.
+server-model-path: server
+	@bash tools/check_server_model_path.sh $(SERVER_BIN)
 
 # Verifies every EOSI_LOG_ERROR("...") string in src/ is unique so
 # eos_last_error() pinpoints the failing site. Wraps

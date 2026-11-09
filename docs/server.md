@@ -11,6 +11,7 @@ which talks to it on `localhost:7777`.
 ./eosllm-server                          # bind 127.0.0.1:7777
 ./eosllm-server --port 7878              # custom port
 ./eosllm-server --allow-origin chrome-extension://abcd...
+./eosllm-server --models-dir ~/models    # allow models from this directory
 ```
 
 ## Routes
@@ -41,7 +42,7 @@ Token-streaming generation. Request body is a JSON object:
 {
   "prompt": "Hello, ",
   "max_tokens": 64,
-  "model": "/path/to/model.gguf"   // optional; see below
+  "model": "/path/to/models/model.gguf"   // optional; see below
 }
 ```
 
@@ -49,7 +50,7 @@ Token-streaming generation. Request body is a JSON object:
 |---|---|---|---|
 | `prompt` | yes | — | UTF-8 string. Tokenized via the model's tokenizer. |
 | `max_tokens` | no | 64 | Upper bound on emitted tokens. Capped at 8192. |
-| `model` | no | — | Path on the daemon's filesystem to the model file. When omitted the daemon runs the smoke flow (NULL model — useful for protocol smoke tests without a real `.gguf` at hand). |
+| `model` | no | — | Path on the daemon's filesystem to the model file. It must resolve (after following symlinks and `..`) to an existing regular file inside `--models-dir`; a relative name is taken relative to that directory. Otherwise, or when the daemon was started without `--models-dir`, the request gets `403 Forbidden`. When omitted the daemon runs the smoke flow (NULL model — useful for protocol smoke tests without a real `.gguf` at hand). |
 
 Response is `text/event-stream` (SSE). Each token is delivered as:
 
@@ -85,6 +86,21 @@ CORS:
   (e.g. `chrome-extension://aiabcdefghij...`).
 - The browser extension's installer prints the right argument
   for you; see `browser-extension/README.md`.
+
+Model files:
+
+- `"model"` comes from the client, and there is no authentication, so
+  the daemon never opens it as given. Start it with
+  `--models-dir DIR`; only regular files inside `DIR` can be opened.
+  Paths outside it, `..` escapes, symlinks that point outside it,
+  missing files and anything that is not a regular file (directories,
+  FIFOs, devices) get `403 Forbidden`.
+- The path is checked and then opened in a second step, so `DIR` must
+  not be writable by untrusted users (one who can write there could
+  swap a checked file for a symlink in between).
+- Without `--models-dir` every model path is refused (the smoke flow
+  without `"model"` still works).
+- `make server-model-path` checks this.
 
 Other limits:
 
