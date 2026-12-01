@@ -79,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         bv = float(b["giga_ops_per_s"])
         cv = float(c["giga_ops_per_s"])
         if bv == 0:
-            delta_pct = 0.0
+            delta_pct = 0.0 if cv == 0 else float("inf")
         else:
             delta_pct = (cv - bv) * 100.0 / bv
         if delta_pct < -args.threshold_pct:
