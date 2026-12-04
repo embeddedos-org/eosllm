@@ -179,6 +179,32 @@ static void test_f16_roundtrip(void) {
     }
 }
 
+static void test_f16_round_half_even(void) {
+    /* A float exactly halfway between two binary16 values rounds to the one
+     * with an even mantissa (IEEE 754 round-to-nearest-even). Bits given so
+     * the inputs are exact. */
+    static const struct { uint32_t f; eosi_f16_t h; } cases[] = {
+        { 0x3F801000u, 0x3C00u },  /* 1 + 2^-11: tie -> 1.0 (even)        */
+        { 0x3F803000u, 0x3C02u },  /* 1 + 3*2^-11: tie -> 1 + 2^-9 (even) */
+        { 0x3F801001u, 0x3C01u },  /* just above the tie -> up            */
+        { 0x3F800FFFu, 0x3C00u },  /* just below the tie -> down          */
+        { 0xBF801000u, 0xBC00u },  /* -(1 + 2^-11) -> -1.0                */
+        { 0x477FEFFFu, 0x7BFFu },  /* just below 65520 -> 65504 (max)     */
+        { 0x477FF000u, 0x7C00u },  /* 65520: tie, odd 65504 -> infinity   */
+        { 0x33000000u, 0x0000u },  /* 2^-25: subnormal tie -> 0 (even)    */
+        { 0x33C00000u, 0x0002u },  /* 3*2^-25: tie -> 2*2^-24 (even)      */
+        { 0x33A00000u, 0x0001u },  /* 2.5*2^-25: below the tie -> 2^-24   */
+        { 0x387FE000u, 0x0400u },  /* 2^-14 - 2^-25: tie, odd -> 2^-14    */
+    };
+    unsigned i;
+    for (i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        float f;
+        memcpy(&f, &cases[i].f, sizeof(f));
+        CHECK(eosi_f32_to_f16(f) == cases[i].h,
+              "f32 -> f16 rounds a tie to the even value");
+    }
+}
+
 static void test_f16_subnormal(void) {
     /* binary16 subnormals are mant * 2^-24 (largest: 1023 * 2^-24).
      * Real F16 weights and q8_0 / q4_k block scales land here. */
@@ -1633,6 +1659,7 @@ int main(void) {
     test_matmul_f32();
     test_f16_roundtrip();
     test_f16_subnormal();
+    test_f16_round_half_even();
     test_matmul_q8_oracle_gguf();
     test_matmul_q4_k_oracle();
     test_q8_0_dequant_quant_roundtrip();

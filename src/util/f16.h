@@ -69,14 +69,21 @@ static inline eosi_f16_t eosi_f32_to_f16(float f) {
             mant |= 0x800000u;
             {
                 uint32_t shift = (uint32_t)(14 - e);
-                uint32_t round = (mant >> (shift - 1)) & 1u;
-                return (eosi_f16_t)(sign | (uint16_t)((mant >> shift) + round));
+                uint32_t half  = 1u << (shift - 1);
+                uint32_t rest  = mant & ((1u << shift) - 1u);
+                uint32_t out   = mant >> shift;
+                /* Round to nearest, ties to even (IEEE 754 default). */
+                if (rest > half || (rest == half && (out & 1u))) ++out;
+                return (eosi_f16_t)(sign | (uint16_t)out);
             }
         }
         {
-            uint32_t round = (mant >> 12) & 1u;
-            uint32_t out   = (uint32_t)(e << 10) | (mant >> 13);
-            return (eosi_f16_t)(sign | (uint16_t)(out + round));
+            uint32_t rest = mant & 0x1FFFu;
+            uint32_t out  = (uint32_t)(e << 10) | (mant >> 13);
+            /* Round to nearest, ties to even. A carry out of the mantissa
+             * moves to the next exponent, and past 65504 to infinity. */
+            if (rest > 0x1000u || (rest == 0x1000u && (out & 1u))) ++out;
+            return (eosi_f16_t)(sign | (uint16_t)out);
         }
     }
 }
