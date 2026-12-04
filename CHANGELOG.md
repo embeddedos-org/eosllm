@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `eosi_f32_to_f16()` rounds a value exactly halfway between two binary16 values to the even one (IEEE 754 round-to-nearest-even). It rounded every tie up, so 1 + 2^-11 became 1 + 2^-10 instead of 1.0, and 2^-25 became the smallest subnormal instead of 0. Checked against the hardware conversion for every non-NaN float: 31,744 ties differed before, none now. It is used for the q8_0 and q1_58 block scales when quantizing.
 - `eosllm-cli --stream-jsonl` ends a run that fails before its first token with one terminator record carrying every documented key (`n_tokens`, `ms`, `tok_per_s`) and a `detail` naming the failing call. A failed library init, model open or session open used to print nothing on stdout, and a failed prompt feed printed a terminator without `n_tokens`, `ms` and `tok_per_s`.
 - `eosllm-cli` stops generating when the model emits `tokenizer.ggml.eos_token_id` and reports `"reason":"eos"` in `--stream-jsonl`. It used to print the end-of-sequence token and keep going until `--n`.
 - `eos_session_feed()` puts each prompt token into the KV cache once. The last token of the prompt used to go in twice (once in the prefill and again on the first `eos_session_step()`), so the first new token was predicted from the wrong context, and a prompt that exactly filled `--ctx` produced no token at all.
