@@ -432,6 +432,9 @@ smoke: cli
 #   stop-at-eos       : tests/cli/test_stop_at_eos.sh generates from a tiny
 #                       Llama GGUF and expects generation to end at the
 #                       model's eos_token_id with reason "eos".
+#   count-args        : tests/cli/test_count_args.sh expects exit 2 for a
+#                       --n/--max-tokens/--ctx value that is not a whole
+#                       number >= 0.
 # Every variant exits 0 when it reaches its happy/expected outcome.
 smoke-all: cli
 	@set -e; \
@@ -463,7 +466,9 @@ smoke-all: cli
 	  || { echo "FAIL: --metadata smoke missing architecture key"; echo "$$o"; exit 1; }; \
 	echo "--- stop-at-eos ---"; \
 	bash tests/cli/test_stop_at_eos.sh; \
-	echo "smoke-all: OK (7 variants, expected output verified in each)"
+	echo "--- count-args ---"; \
+	bash tests/cli/test_count_args.sh; \
+	echo "smoke-all: OK (8 variants, expected output verified in each)"
 
 # all-checks: one-command "is the tree healthy" gate. Chains every
 # correctness + lifecycle + sanitizer + perf-regression check that
