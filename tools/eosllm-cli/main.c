@@ -10,6 +10,8 @@
  * synthetic GGUF — useful as an integration smoke when no real model
  * file is at hand (CI nightly, devcontainers).
  */
+#include <errno.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -251,6 +253,30 @@ static void jsonl_error_done(const char *call, eos_status_t s) {
     fflush(stdout);
 }
 
+/* Parse a count option (--n, --max-tokens, --ctx). The whole argument must
+ * be a non-negative decimal integer that fits in an int; anything else
+ * ("abc", "4k", "1e3", "-1", "") is a usage error. atoi() turned those
+ * into 0, 4, 1 or -1 and the run went ahead with that value. */
+static int parse_count(const char *opt, const char *s, int *out) {
+    char *end = NULL;
+    long  v;
+
+    if (*s < '0' || *s > '9') {
+        fprintf(stderr, "eosllm-cli: bad %s '%s', expected a whole number >= 0\n",
+                opt, s);
+        return -1;
+    }
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno != 0 || *end != '\0' || v > INT_MAX) {
+        fprintf(stderr, "eosllm-cli: bad %s '%s', expected a whole number >= 0\n",
+                opt, s);
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *model_path = NULL;
     const char *prompt     = NULL;
@@ -275,9 +301,15 @@ int main(int argc, char **argv) {
     for (i = 1; i < argc; ++i) {
         if      (!strcmp(argv[i], "--model")     && i + 1 < argc) model_path = argv[++i];
         else if (!strcmp(argv[i], "--prompt")    && i + 1 < argc) prompt     = argv[++i];
-        else if (!strcmp(argv[i], "--n")         && i + 1 < argc) n_predict  = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) n_predict = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--ctx")       && i + 1 < argc) max_ctx    = atoi(argv[++i]);
+        else if ((!strcmp(argv[i], "--n") || !strcmp(argv[i], "--max-tokens"))
+                 && i + 1 < argc) {
+            if (parse_count(argv[i], argv[i + 1], &n_predict) != 0) return 2;
+            ++i;
+        }
+        else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) {
+            if (parse_count(argv[i], argv[i + 1], &max_ctx) != 0) return 2;
+            ++i;
+        }
         else if (!strcmp(argv[i], "--scheduler") && i + 1 < argc) sched      = argv[++i];
         else if (!strcmp(argv[i], "--stream-jsonl"))               stream_jsonl = 1;
         else if (!strcmp(argv[i], "--smoke"))                     smoke      = 1;
