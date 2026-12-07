@@ -39,6 +39,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 
 #include "eosllm/eosllm.h"
 #include "eosllm/model.h"
@@ -187,9 +189,63 @@ static int json_parse_string(const char *cursor, char *out, size_t cap) {
     return cursor[i] == '"' ? (int)w : -1;
 }
 
+/* Strict non-negative decimal integer parse, the CLI-count rule (#40):
+ * skip leading blanks, require at least one digit, reject errno/range
+ * and any value > max. On success *end points just past the last digit
+ * and *out holds the value. atoi() silently turned "-1"/"4k"/"abc"
+ * into -1/4/0 and the caller went ahead with that value; here those
+ * fail. Returns 0 on success, -1 otherwise. */
+static int parse_nonneg_long(const char *s, long max, char **end, long *out) {
+    char *e = NULL;
+    long  v;
+
+    if (s == NULL) return -1;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s < '0' || *s > '9') return -1;
+    errno = 0;
+    v = strtol(s, &e, 10);
+    if (errno != 0 || v > max) return -1;
+    if (end != NULL) *end = e;
+    if (out != NULL) *out = v;
+    return 0;
+}
+
+/* Parse a Content-Length header value (the text after "Content-Length:").
+ * Returns 0 and sets *out for a valid value (0..HTTP_MAX_REQ_BYTES),
+ * 1 when the value is a well-formed non-negative integer above the
+ * request cap (caller answers 413), and -1 when it is not a
+ * non-negative decimal integer at all (caller answers 400). A value
+ * that overflows long is well-formed but over the cap, so it is 1,
+ * not -1. */
+static int parse_content_length(const char *s, size_t *out) {
+    char *end = NULL;
+    long  v;
+
+    if (s == NULL) return -1;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s < '0' || *s > '9') return -1;
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno == ERANGE) return 1;
+    if (errno != 0) return -1;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\r' && *end != '\n' && *end != '\0') return -1;
+    if (v > (long)HTTP_MAX_REQ_BYTES) return 1;
+    *out = (size_t)v;
+    return 0;
+}
+
 static int json_parse_int(const char *cursor) {
+    char *end = NULL;
+    long  v;
+
     if (cursor == NULL) return -1;
-    return atoi(cursor);
+    /* Reuses the validated-integer helper (#41): "4k" used to parse as
+     * 4 via atoi(); now it fails and the caller clamps to the default. */
+    if (parse_nonneg_long(cursor, INT_MAX, &end, &v) != 0) return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
+    if (*end != ',' && *end != '}' && *end != '\0') return -1;
+    return (int)v;
 }
 
 /* ------------------------------------------------------------------ */
@@ -543,10 +599,18 @@ static void serve_one(SOCKET cli) {
             return;
         }
         if (strcmp(method, "POST") == 0 && strcmp(path, "/generate") == 0) {
-            /* Locate Content-Length to bound the body read. */
+            /* Locate Content-Length to bound the body read. Validate it
+             * like the CLI counts (#40): a negative or malformed value
+             * used to flow through atoi() into a (size_t) cast, so "-1"
+             * became SIZE_MAX and handle_generate() read out of bounds
+             * (#41). Malformed -> 400, over the request cap -> 413. */
             const char *cl = strstr(req, "Content-Length:");
             size_t body_len = 0;
-            if (cl != NULL) body_len = (size_t)atoi(cl + 15);
+            if (cl != NULL) {
+                int rc = parse_content_length(cl + 15, &body_len);
+                if (rc < 0) { respond_400(cli, "malformed Content-Length"); return; }
+                if (rc > 0) { respond_413(cli); return; }
+            }
             /* If body wasn't fully received, keep reading. */
             while (total - header_end < body_len) {
                 int n;
@@ -558,6 +622,13 @@ static void serve_one(SOCKET cli) {
                 req[total] = '\0';
             }
             if (body_len == 0) { respond_400(cli, "empty body"); return; }
+            /* Fail closed if the client closed before sending the whole
+             * declared body: handle_generate() must never see a length
+             * larger than the bytes actually in the buffer. */
+            if (body_len > total - header_end) {
+                respond_400(cli, "incomplete body");
+                return;
+            }
             handle_generate(cli, req + header_end, body_len);
             return;
         }

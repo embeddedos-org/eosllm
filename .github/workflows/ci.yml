@@ -76,6 +76,13 @@ jobs:
         if: matrix.os != 'windows-2022'
         run: make cli && bash tests/cli/test_metadata_file_type.sh
 
+      # #41: a malformed Content-Length used to crash eosllm-server with
+      # SIGSEGV. The regression test sends raw negative / non-numeric /
+      # over-cap values and asserts 400/413 plus a still-alive server.
+      - name: Server rejects malformed Content-Length
+        if: matrix.os != 'windows-2022'
+        run: make server && bash tests/server/test_content_length.sh
+
       - name: Install Python test dependencies
         # The Python tests are stdlib-only wrappers around the C core;
         # only the test runners themselves need installing.
